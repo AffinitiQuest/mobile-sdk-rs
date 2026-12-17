@@ -19,7 +19,8 @@ use reqwest::StatusCode;
 use serde_json::json;
 use ssi_jws::{Jws, JwsSignature};
 use base64_url;
-use sha2::{Sha256, Digest};
+use isomdl::cose::verifying_key::AnyVerifyingKey;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use crate::reader::coset::CoseKeyBuilder;
 //use ssi_claims::ssi_jwt::ToDecodedJwt;
 
@@ -261,7 +262,8 @@ pub struct W3CVerificationData {
 /// payload.
 ///
 /// For each `~`-separated disclosure string D (everything after the base JWT):
-///   1. Compute `SHA-256(D)` and base64url-encode it.
+///   1. Compute `hash(D)` with the payload's `_sd_alg` (`sha-256` when absent, as SD-JWT specifies; `sha-384`,
+///      `sha-512`) and base64url-encode it. An unknown `_sd_alg` accepts no disclosures.
 ///   2. Verify the hash appears in an `_sd` array inside the VC payload — if the hash is not
 ///      committed to by the issuer the disclosure is silently dropped (prevents claim injection).
 ///   3. Decode D from base64url, parse as `[salt, name, value]`, and add `name → value` to the
@@ -305,6 +307,21 @@ fn decode_sd_jwt_disclosures(
         return HashMap::new();
     }
 
+    // The issuer's disclosure hash algorithm (top-level `_sd_alg` of the issuer-signed payload).
+    let sd_alg = vc.get("_sd_alg").and_then(|v| v.as_str()).unwrap_or("sha-256");
+    let hash_disclosure = |disclosure: &str| -> Option<Vec<u8>> {
+        match sd_alg {
+            "sha-256" => Some(Sha256::digest(disclosure.as_bytes()).to_vec()),
+            "sha-384" => Some(Sha384::digest(disclosure.as_bytes()).to_vec()),
+            "sha-512" => Some(Sha512::digest(disclosure.as_bytes()).to_vec()),
+            _ => None,
+        }
+    };
+    if hash_disclosure("").is_none() {
+        log::warn!("[decode_sd_jwt_disclosures] unsupported _sd_alg '{sd_alg}' — no disclosures accepted");
+        return HashMap::new();
+    }
+
     let mut claims = HashMap::new();
 
     // Disclosures are parts[1..]; the last segment may be a KB-JWT (contains two dots).
@@ -314,7 +331,9 @@ fn decode_sd_jwt_disclosures(
         }
 
         // Step 1: verify the disclosure hash is committed to by the issuer.
-        let hash_bytes = Sha256::digest(disclosure.as_bytes());
+        let Some(hash_bytes) = hash_disclosure(disclosure) else {
+            continue;
+        };
         let hash_b64 = base64_url::encode(&hash_bytes);
         if !sd_hashes.contains(&hash_b64) {
             // Not committed to — skip to prevent claim injection.
@@ -339,12 +358,12 @@ fn decode_sd_jwt_disclosures(
 pub fn get_jwt_properties(jwt: &str) -> Result<W3CVerificationData, MDLReaderResponseError> {
     // SD-JWT format: base_jwt~disclosure1~...~kb_jwt — parse only the base JWT.
     let base_jwt = jwt.split('~').next().unwrap_or(jwt);
-    let jws = Jws::new(base_jwt).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to parse JWT.".to_string() })?;
-    let decoded_jwt = jws.to_decoded_jwt().map_err(|_| MDLReaderResponseError::Generic { value: "Failed to get decoded JWT.".to_string() })?;
-    let claims: JWTClaims = decoded_jwt.signing_bytes.payload;
-    // Serialize the full claims struct (registered + private are both #[serde(flatten)]),
-    // so the resulting object contains all JWT claims including "vc", "vct", "cnf", "_sd", etc.
-    let all_claims = serde_json::to_value(&claims).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to serialize claims.".to_string() })?;
+    // Decode the payload directly — every claim ("vc", "vct", "cnf", "_sd", ...) as the issuer wrote it. Not through
+    // ssi's JWT decoder: it only accepts the algorithms ssi knows and fails on ES512 / ML-DSA headers. The signature
+    // is verified separately (verify_issuer_jws).
+    let payload_b64 = base_jwt.split('.').nth(1).ok_or(MDLReaderResponseError::Generic { value: "Failed to parse JWT.".to_string() })?;
+    let payload_bytes = base64_url::decode(payload_b64).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to decode JWT payload.".to_string() })?;
+    let all_claims: serde_json::Value = serde_json::from_slice(&payload_bytes).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to get decoded JWT.".to_string() })?;
     let verifiable_credential = all_claims.as_object().ok_or(MDLReaderResponseError::Generic { value: "Failed to parse claims.".to_string() })?;
 
     // Support two credential structures:
@@ -436,6 +455,42 @@ pub async fn fetch_did_document(
     }
 }
 
+/// Verify the issuer's compact JWS (JWT VC, or the issuer-signed part of an SD-JWT) with `jwk`: EC P-256 / P-384 /
+/// P-521 or AKP ML-DSA. The JWS `alg` must match the key. Returns whether it verified and, if not, why.
+/// A short name of a JWT VC / SD-JWT for log lines: `jti`, else `vc.id`, else `vct`, with the issuer and the JWS alg.
+fn jwt_label(base_jwt: &str) -> String {
+    let decode = |part: Option<&str>| -> serde_json::Value {
+        part.and_then(|p| base64_url::decode(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    let mut parts = base_jwt.split('.');
+    let header = decode(parts.next());
+    let payload = decode(parts.next());
+    let str_at = |v: &serde_json::Value, ptr: &str| v.pointer(ptr).and_then(|x| x.as_str()).map(str::to_string);
+    let id = str_at(&payload, "/jti")
+        .or_else(|| str_at(&payload, "/vc/id"))
+        .or_else(|| str_at(&payload, "/vct").map(|vct| format!("vct {vct}")))
+        .unwrap_or_else(|| "(no id)".into());
+    let iss = str_at(&payload, "/iss").or_else(|| str_at(&payload, "/vc/issuer")).unwrap_or_default();
+    format!("{id} (iss {iss}, alg {})", str_at(&header, "/alg").unwrap_or_default())
+}
+
+fn verify_issuer_jws(base_jwt: &str, jwk: &serde_json::Value) -> (bool, Option<String>) {
+    let label = jwt_label(base_jwt);
+    let result = AnyVerifyingKey::from_jwk(jwk).and_then(|key| key.verify_compact_jws(base_jwt).map(|_| key));
+    match result {
+        Ok(key) => {
+            log::info!("[get_jwt] {label}: issuer signature VERIFIED ({} key)", key.name());
+            (true, None)
+        }
+        Err(e) => {
+            log::info!("[get_jwt] {label}: issuer signature FAILED: {e}");
+            (false, Some(format!("Issuer signature not verified: {e}")))
+        }
+    }
+}
+
 #[tokio::main]
 pub async fn get_jwt(jwt: &str, dids: HashMap<String, String>, resolve_dids: bool) -> Result<W3CVerificationData, MDLReaderResponseError>  {
     // SD-JWT format: base_jwt~disclosure1~...~kb_jwt — parse only the base JWT.
@@ -443,12 +498,8 @@ pub async fn get_jwt(jwt: &str, dids: HashMap<String, String>, resolve_dids: boo
     let header = jwt::decode_header(base_jwt).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to decode JWT header.".to_string() })?;
     // SD-JWT VC: issuer public key is embedded in the "jwk" header claim (no DID resolution needed)
     if let Some(jwk_val) = header.claim("jwk") {
-        let jwk: ssi::jwk::JWK = serde_json::from_value(jwk_val.clone())
-            .map_err(|_| MDLReaderResponseError::Generic { value: "Failed to parse JWK from header.".to_string() })?;
-        let jws = Jws::new(base_jwt).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to parse JWT for verification.".to_string() })?;
-        let verification_result = jws.verify(&jwk).await.map_err(|_| MDLReaderResponseError::Generic { value: "Failed to verify credential signature.".to_string() })?.is_ok();
         let mut jwt_info: W3CVerificationData = get_jwt_properties(jwt)?;
-        jwt_info.issuer_authentication = verification_result;
+        (jwt_info.issuer_authentication, jwt_info.issuer_auth_failure_reason) = verify_issuer_jws(base_jwt, jwk_val);
         return Ok(jwt_info);
     }
 
@@ -474,12 +525,9 @@ pub async fn get_jwt(jwt: &str, dids: HashMap<String, String>, resolve_dids: boo
             let key_id = format!("#{fragment_string}");
             let key_id_abs = format!("{}#{fragment_string}", without_fragment.as_str());
             if vm["id"] == key_id || vm["id"] == key_id_abs {
-                let jws = Jws::new(base_jwt).map_err(|_| MDLReaderResponseError::Generic { value: "Failed to parse JWT for verification.".to_string() })?;
-                let public_key_jwk = vm["publicKeyJwk"].as_object().ok_or(MDLReaderResponseError::Generic { value: "Failed to get publicKeyJWK from DID.".to_string() })?;
-                let key: ssi::jwk::JWK = serde_json::json!(public_key_jwk).try_into().map_err(|_| MDLReaderResponseError::Generic { value: "Failed to parse Issuer JWK from DID Document.".to_string() })?;
-                let verification_result = jws.verify(&key).await.map_err(|_| MDLReaderResponseError::Generic { value: "Failed to verify credential signature.".to_string() })?.is_ok();
+                let public_key_jwk = vm.get("publicKeyJwk").ok_or(MDLReaderResponseError::Generic { value: "Failed to get publicKeyJWK from DID.".to_string() })?;
                 let mut jwt_info: W3CVerificationData = get_jwt_properties(jwt)?;
-                jwt_info.issuer_authentication = verification_result;
+                (jwt_info.issuer_authentication, jwt_info.issuer_auth_failure_reason) = verify_issuer_jws(base_jwt, public_key_jwk);
                 log::info!("Credential Status: {:#?}", jwt_info.credential_status);
                 return Ok(jwt_info)
             }
@@ -763,4 +811,110 @@ pub async fn handle_response(
                                 })
                                 .collect();
     Ok(verified_responses)
+}
+
+#[cfg(test)]
+mod sd_alg_test {
+    use super::decode_sd_jwt_disclosures;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+
+    const DISCLOSURE_JSON: &str = r#"["salt-1","given_name","Alice"]"#;
+
+    fn disclosure() -> String {
+        base64_url::encode(DISCLOSURE_JSON.as_bytes())
+    }
+
+    /// An issuer payload committing to `hash` in `_sd`, with `_sd_alg` when given.
+    fn payload(hash: Vec<u8>, sd_alg: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+        let mut p = serde_json::Map::new();
+        p.insert("_sd".into(), serde_json::json!([base64_url::encode(&hash)]));
+        if let Some(alg) = sd_alg {
+            p.insert("_sd_alg".into(), serde_json::json!(alg));
+        }
+        p
+    }
+
+    fn decode(payload: &serde_json::Map<String, serde_json::Value>) -> Option<serde_json::Value> {
+        let sd_jwt = format!("header.payload.signature~{}~", disclosure());
+        decode_sd_jwt_disclosures(&sd_jwt, payload).get("given_name").cloned()
+    }
+
+    #[test]
+    fn accepts_disclosures_hashed_with_the_issuer_sd_alg() {
+        let d = disclosure();
+        assert_eq!(decode(&payload(Sha256::digest(&d).to_vec(), Some("sha-256"))), Some("Alice".into()));
+        assert_eq!(decode(&payload(Sha384::digest(&d).to_vec(), Some("sha-384"))), Some("Alice".into()));
+        assert_eq!(decode(&payload(Sha512::digest(&d).to_vec(), Some("sha-512"))), Some("Alice".into()));
+    }
+
+    #[test]
+    fn defaults_to_sha_256_when_sd_alg_is_absent() {
+        assert_eq!(decode(&payload(Sha256::digest(disclosure()).to_vec(), None)), Some("Alice".into()));
+    }
+
+    #[test]
+    fn rejects_a_disclosure_hashed_with_another_algorithm() {
+        // committed with SHA-256 but the issuer declares sha-384: not a match
+        assert_eq!(decode(&payload(Sha256::digest(disclosure()).to_vec(), Some("sha-384"))), None);
+    }
+
+    #[test]
+    fn accepts_nothing_for_an_unknown_sd_alg() {
+        assert_eq!(decode(&payload(Sha256::digest(disclosure()).to_vec(), Some("md5"))), None);
+    }
+}
+
+/// Issuer signatures of JWT VCs and SD-JWTs with ES256 / ES384 / ES512 / ML-DSA-65 / ML-DSA-87, from fixtures signed
+/// with jose (Node 24): through a did:web-style DID document (kid) and through an embedded header jwk (SD-JWT VC).
+#[cfg(test)]
+mod issuer_jws_test {
+    use super::{get_jwt, get_jwt_properties, verify_issuer_jws};
+
+    fn cases() -> Vec<serde_json::Value> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/res/jwt_vc/issuer_jws_cases.json")).unwrap();
+        fixture["cases"].as_array().unwrap().clone()
+    }
+
+    /// The verification method the JWS kid points to, as get_jwt selects it.
+    fn did_document_key(case: &serde_json::Value, jwt: &str) -> serde_json::Value {
+        let header: serde_json::Value =
+            serde_json::from_slice(&base64_url::decode(jwt.split('.').next().unwrap()).unwrap()).unwrap();
+        let kid = header["kid"].as_str().unwrap();
+        let doc: serde_json::Value = serde_json::from_str(case["did_document"].as_str().unwrap()).unwrap();
+        doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["id"] == kid)
+            .map(|vm| vm["publicKeyJwk"].clone())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn issuer_signatures_verify_for_every_algorithm_and_negatives_fail() {
+        let mut checked = 0;
+        for case in cases() {
+            let name = case["name"].as_str().unwrap();
+            let jwt = case["jwt"].as_str().unwrap();
+            let expect_valid = case["expect_valid"].as_bool().unwrap();
+            let base_jwt = jwt.split('~').next().unwrap();
+            let (verified, reason) = if case.get("did_document").is_some() {
+                verify_issuer_jws(base_jwt, &did_document_key(&case, base_jwt))
+            } else {
+                let info = get_jwt(jwt, Default::default(), false).unwrap_or_else(|e| panic!("{name}: get_jwt failed: {e:?}"));
+                (info.issuer_authentication, info.issuer_auth_failure_reason)
+            };
+            assert_eq!(verified, expect_valid, "{name}: verified={verified}, reason={reason:?}");
+            if !expect_valid {
+                assert!(reason.is_some(), "{name}: a failure must carry a reason");
+            }
+            // Claims decode for every algorithm (ssi's JWT decoder rejected ES512 / ML-DSA headers).
+            if expect_valid {
+                get_jwt_properties(jwt).unwrap_or_else(|e| panic!("{name}: claims did not decode: {e:?}"));
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 14);
+    }
 }

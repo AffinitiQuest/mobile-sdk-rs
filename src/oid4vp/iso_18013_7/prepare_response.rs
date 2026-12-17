@@ -20,7 +20,8 @@ use openid4vp::core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
-use ssi::claims::cose::coset::{self, CoseSign1Builder};
+// isomdl's coset (0.4): PreparedCoseSign1 takes its types; ssi's coset is a different (0.3) version.
+use isomdl::cose::coset::{self, CoseSign1Builder};
 
 use crate::crypto::KeyStore;
 
