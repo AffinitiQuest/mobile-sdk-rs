@@ -35,6 +35,10 @@ either = "1.13"
 futures = "0.3"
 futures-util = "0.3.31"
 hex = "0.4.3"
+# Not used directly. libc >= 0.2.19x gates AF_SYS_CONTROL / SYSPROTO_* to macOS only,
+# which breaks rustix (async-std -> async-io/polling -> rustix) on iOS targets.
+# Pinned to the version both iOS and Android are built/tested with; remove once rustix is fixed.
+libc = "=0.2.169"
 # Patch of josekit to support RustCrypto for JWE generation in the 18013-7 Annex B OID4VP profile.
 # Default josekit uses openssl which cannot be easily used in a mobile library.
 josekit = { git = "https://github.com/cobward/josekit-rs", rev = "635c8a7" }
