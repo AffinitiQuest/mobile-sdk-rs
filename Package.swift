@@ -22,8 +22,8 @@ let package = Package(
         .binaryTarget(
            name: "RustFramework",
            url:
-               "https://github.com/affinitiquest/mobile-sdk-rs/releases/download/1.0.19/RustFramework.xcframework.zip",
-           checksum: "f1021b9d26738f5c2108069539a04ea8c520960d5c9d20cbc8d6b45e292a04de"),
+               "https://github.com/affinitiquest/mobile-sdk-rs/releases/download/1.0.20/RustFramework.xcframework.zip",
+           checksum: "8ab8412aab12d65b32ed07210f0094d1ed8917df4f558dfd5a22a3fd7701a8b9"),
         .target(
             name: "SpruceIDMobileSdkRs",
             dependencies: [
